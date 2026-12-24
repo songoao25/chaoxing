@@ -430,12 +430,40 @@ class HumanLikeWriter:
             + ("当前维度/知识点：" + str(context) + "\n" if context else "")
             + "请结合课程里的概念和一个具体场景回答，说明你的判断和可能的取舍。"
               "没有真实经历就写成假设句或课堂案例，不要编造实习/职位/数据。"
+              "整段不要出现「我在…/我做过…/我实习…」这类第一人称经历句，"
+              "要举例就用「如果一家企业…」「课上的案例里…」的写法。"
               "结尾不要总结升华，可以停在一处还不确定的地方。"
               "回答要自然、具体、连贯，控制在 180~" + str(max(240, max_chars))
               + " 字，只输出回答正文。"
         )
         return self._generate_text(user, max_chars, require_hesitation=True,
                                    temperature=0.7, max_tokens=900)
+
+    def dialogue_reply(self, ai_message: str, requirement: str = "", history=None,
+                       max_chars: int = 90) -> str:
+        """角色扮演对话里的一句学生发言：短、口语、可以追问，不编经历."""
+        #
+        # 情景对话不是论坛回帖：不能用 discussion() 那种"中等水平长回复"的写法，
+        # 否则要么被判成编造经历，要么一句话就是小作文，AI 那边接不住。
+        context = "\n".join(
+            str(item).strip() for item in (history or [])[-4:] if str(item).strip()
+        )
+        user = (
+            "这是一次课堂里的角色扮演对话练习。\n"
+            + (requirement + "\n" if requirement else "")
+            + ("刚才的对话：\n" + context + "\n" if context else "")
+            + "对方刚说：" + str(ai_message) + "\n"
+            "请以你扮演的身份回一句话（30~" + str(max(40, max_chars)) + " 字）：\n"
+            "- 先接住对方说的内容，再追问一个具体问题，或者说一句自己的看法；\n"
+            "- 用口语，不要写成书面段落，不要排比、不要金句、不要总结升华；\n"
+            "- 不要编造个人经历（实习/兼职/家里做生意），不要说“这门课/教材上讲”；\n"
+            "- 不要用“首先/其次/总的来说”这类模板连接词；\n"
+            "- 只输出这句话本身。"
+        )
+        # 角色对话是一来一回的短句，不按"讨论帖要有犹豫痕迹"来卡：
+        # 只保留"不编经历、不写课本来历"这类硬检查。
+        return self._generate_text(user, max_chars, require_hesitation=False,
+                                   temperature=0.85, max_tokens=260)
 
     # AI 实践的客观题用多票自洽：同一个 prompt 采样几次取多数，降低偶发误判
     OBJECTIVE_VOTES = 3

@@ -317,6 +317,22 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> Tuple[List[Dict[st
 
         # 处理无job字段的特殊任务
         if card.get("job") is None:
+            # 新版章节把"插入文档"放在 attachments 里：没有 job 字段，
+            # 但带 jobid + property.module=insertdoc。不认它的话，
+            # 整章会被当成空章节（第8章"战略决策阶段"就是这样），
+            # 任务引擎永远拿不到 stuJobInfo。
+            property_data = card.get("property") or {}
+            if str(property_data.get("module") or "").lower() == "insertdoc":
+                job_list.append({
+                    "jobid": str(card.get("jobid") or property_data.get("jobid") or ""),
+                    "otherinfo": card.get("otherInfo", ""),
+                    "jtoken": card.get("jtoken", ""),
+                    "name": property_data.get("name") or "",
+                    "type": "document",
+                    "enc": card.get("enc", ""),
+                    "property": property_data,
+                })
+                continue
             # 尝试识别阅读任务
             read_job = _process_read_task(card)
             if read_job:

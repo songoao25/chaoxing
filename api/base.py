@@ -250,6 +250,13 @@ def build_completion_fields(form: dict, question: dict):
     answer = form.get(f"answer{question_id}", "")
     declared = _positive_int(form.get(f"tiankongsize{question_id}"))
     parts = split_completion_answer(answer, expected_count=declared)
+    if declared and len(parts) < declared:
+        # 题目声明 4 空、答案只给 3 项时，平台会把空着的空判错（实测第6章作业
+        # 因此只拿 50 分）。这里必须留痕，不能悄悄提交半截答案。
+        logger.warning(
+            "填空题答案只有 {} 项，但题目声明 {} 空，空着的会判错: {}",
+            len(parts), declared, str(answer)[:80],
+        )
     blank_count = declared or max(len(parts), 1)
 
     form.pop(f"answer{question_id}", None)

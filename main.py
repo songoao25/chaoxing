@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from tqdm import tqdm
 from api.answer import Tiku
-from api.base import Chaoxing, Account, StudyResult
+from api.browser_form import open_page
+from api.browser_reader import open_page as browser_open_page
+from api.cookies import cookie_path
+from api.base import Chaoxing, Account, SessionManager, StudyResult
 from api.exceptions import LoginError, InputFormatError
 from api.configfile import read_config_file
 from api.guard import check_before_run, hard_stop, UserAbort
@@ -34,6 +37,7 @@ from api.task_center import (
     PLAN_TYPE_VIDEO,
     PLAN_TYPE_HOMEWORK,
     PLAN_TYPE_DISCUSS,
+    PLAN_TYPE_SURVEY,
     SUPPORTED_PLAN_TYPES,
     TaskOutcome,
     normalize_submit_mode,
@@ -999,6 +1003,31 @@ def _load_course_point_map(chaoxing: Chaoxing, course: dict) -> dict:
     return {str(point.get("id")): point for point in points}
 
 
+def _retry_chapter_engine_sync(chaoxing, course, point):
+    """章节已刷完但平台没下发 stuJobInfo 时，重走一次文档任务的引擎接口.
+
+    平台只会在"用任务引擎打开并完成文档"时把 stuJobInfo 塞进响应里；
+    章节如果早就刷完了，正常流程拿不到这个字段（第8章"战略决策阶段"就是）。
+    这里挑这一章的文档任务点再打一次 /mooc-ans/job/document?courseEngineInfo=true，
+    平台可能补发同步数据。拿不到就返回 None，绝不伪造 enc。
+    """
+    try:
+        jobs, _info = chaoxing.get_job_list(course, point)
+    except Exception as e:
+        logger.debug("重走引擎同步时读取任务点失败: {}", e)
+        return None
+    for job in jobs or []:
+        # 新版"插入文档"任务点的 jobid 是纯数字（1544176243782568），
+        # 不能只按 "document" 前缀过滤，类型字段也要认。
+        job_type = str(job.get("type") or "").lower()
+        if job_type != "document" and not str(job.get("jobid", "")).startswith("document"):
+            continue
+        stu = chaoxing.finish_engine_document_job(course, job)
+        if isinstance(stu, dict) and stu:
+            return stu
+    return None
+
+
 def _study_task_chapter(tc, chaoxing, course, plan, info, config, point_map, name):
     """Study a chapter and synchronize only platform-provided completion data."""
     # 章节类型：任务点带 knowledgeId，直接复用章节刷课逻辑。
@@ -1026,7 +1055,27 @@ def _study_task_chapter(tc, chaoxing, course, plan, info, config, point_map, nam
     else:
         # 平台没下发同步数据（常见于章节本来就已经刷完）：不伪造 enc，
         # 交给下面的 wait_plan_finished 复查，完成与否只认引擎状态。
-        logger.info("章节已完成但平台未下发同步数据（stuJobInfo），等待任务引擎更新: {}", name)
+        logger.info("章节已完成但平台未下发同步数据（stuJobInfo），尝试重走任务引擎: {}", name)
+        retry = _retry_chapter_engine_sync(chaoxing, course, point)
+        if isinstance(retry, dict) and retry:
+            logger.info("重走任务引擎拿到了 stuJobInfo，正在同步: {}", name)
+            if not tc.sync_chapter_plan(info["encryTaskUserId"], retry):
+                logger.warning("章节成绩同步未被接受，本次不计完成: {}", name)
+                return False
+        else:
+            # 最后一招：用本机浏览器打开任务中心的章节页，让页面自己的 JS
+            # 把"章节已完成"同步给任务引擎（第8章空文档章节就是这么同步上的）。
+            study_url = tc.get_study_url(info["encryTaskUserId"], plan.get("encryptPlanId", ""))
+            username = getattr(getattr(chaoxing, "account", None), "username", "") or ""
+            cookie_file = cookie_path(username) if username else ""
+            opened = bool(study_url and cookie_file and browser_open_page(study_url, cookie_file))
+            if not opened:
+                cookies = SessionManager.get_session().cookies.get_dict()
+                opened = bool(study_url and open_page(study_url, cookies))
+            if opened:
+                logger.info("已用浏览器打开章节任务页，等待任务引擎自己同步: {}", name)
+            else:
+                logger.info("重走任务引擎也没拿到 stuJobInfo，这一章要等平台自己同步: {}", name)
     return True
 
 
@@ -1041,6 +1090,7 @@ def _study_task_media(tc, course, plan, info, plan_type, name, type_name):
         PLAN_TYPE_HOMEWORK: ("study_homework", "作业", True),
         PLAN_TYPE_DISCUSS: ("study_discussion", "主题讨论", True),
         PLAN_TYPE_AI: ("study_ai_practice", "AI 实践", False),
+        PLAN_TYPE_SURVEY: ("study_survey", "问卷", False),
     }[plan_type]
     method = getattr(tc, method_name, None)
     if not callable(method):
@@ -1049,7 +1099,13 @@ def _study_task_media(tc, course, plan, info, plan_type, name, type_name):
             tc.last_outcome = TaskOutcome.UNSUPPORTED
         return None
     logger.info("任务中心{}任务点: {}", label, name)
-    args = (study_url, plan, course) if needs_course else (study_url, plan)
+    if plan_type == PLAN_TYPE_DOCUMENT:
+        # 文档要回读任务中心的 totalTime 才能判断"读够了没有"
+        args = (study_url, plan, info)
+    elif needs_course:
+        args = (study_url, plan, course)
+    else:
+        args = (study_url, plan)
     if method(*args):
         return True
     if (plan_type != PLAN_TYPE_AI and hasattr(tc, "last_outcome")
@@ -1094,7 +1150,12 @@ def _complete_teaching_plan(tc: TaskCenter, chaoxing: Chaoxing, course: dict, pl
             tc.last_outcome = TaskOutcome.COMPLETED
         return True
     # 动作发出去了但任务中心还没显示完成：不算成功，下次运行会重试
-    logger.info("任务点已执行，但任务中心暂未显示完成（可能还在同步）: {}", name)
+    if plan_type == PLAN_TYPE_HOMEWORK and TaskCenter._breakthrough_enabled(plan, "enableWorkScore"):
+        # 作业按"得分"判定时，提交完还得等老师批阅；这时候重交没有意义，
+        # 说清楚原因，别让用户以为是同步延迟。
+        logger.info("作业已提交，该任务点按“作业得分”判定，要等老师批阅后才会完成: {}", name)
+    else:
+        logger.info("任务点已执行，但任务中心暂未显示完成（可能还在同步）: {}", name)
     if hasattr(tc, "last_outcome"):
         tc.last_outcome = TaskOutcome.FAILED
     return False

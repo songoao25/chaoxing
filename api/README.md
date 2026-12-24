@@ -2,6 +2,8 @@
 
 - `__init__.py`: 提供格式化输出辅助函数
 - `base.py`: 提供核心功能，包含主要的Chaoxing类和学习功能
+- `browser_form.py`: 用本机 Chrome 提交必须浏览器会话的问卷（可选；没有 Chrome 会自动降级）
+- `browser_reader.py`: 用本机 ego-browser 真在读文档（可选；没有 ego-browser 自动退回 HTTP 打点）
 - `answer.py`: 提供多种题库接口和答题功能
 - `answer_check.py`: 答案检查和验证
 - `cipher.py`: AES加密解密功能

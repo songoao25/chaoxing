@@ -9,8 +9,10 @@
 # * 不支持的类型（作业/思考题/讨论/未完成证据的章节）不会被假装成已完成
 #
 # 全部测试不联网、不读写用户真实数据。
+import base64
 import json
 import os
+import zlib
 from contextlib import contextmanager
 import sys
 import tempfile
@@ -331,7 +333,7 @@ class FakeGroupEngine:
         self._finish(url)
         return True
 
-    def study_document(self, url, plan=None):
+    def study_document(self, url, plan=None, info=None):
         self._finish(url)
         return True
 
@@ -1947,6 +1949,173 @@ class AIAverageScoreTestCase(unittest.TestCase):
         self.assertEqual(TaskCenter._ai_record_scores(data), [90.0, 70.0])
         self.assertEqual(TaskCenter._ai_average_score(data), 80.0)
         self.assertIsNone(TaskCenter._ai_average_score({}))
+
+
+class DocumentPlatformCreditTestCase(unittest.TestCase):
+    """文档：按平台记账（totalTime）判定读够没有，而不是本地计时."""
+
+    def setUp(self):
+        main.logger.remove()
+
+    def _make(self):
+        return make_task_center([
+            ("documentStudy/learnPage", FakeResponse(text=DOC_LEARN_PAGE)),
+            ("pan-yz.chaoxing.com/screen/v2", FakeResponse(text=DOC_READER_PAGE)),
+            ("data-xxt.aichaoxing.com/analysis/ac_mark", FakeResponse(text="")),
+        ])
+
+    @staticmethod
+    def _plan():
+        return {
+            "planId": 7,
+            "encryptGroupId": "g1",
+            "name": "案例文档",
+            "planBreakthroughSet": {
+                "enableDocumentWatchDuration": 1,
+                "documentWatchDuration": 0.1,
+            },
+        }
+
+    def test_reads_until_platform_credit_is_enough(self):
+        tc = self._make()
+        values = [0, 3, 6]
+        with mock.patch.object(tc, "_document_credited",
+                               side_effect=lambda *a: values.pop(0) if values else 6), \
+             mock.patch.object(tc_mod.time, "sleep", lambda s: None):
+            ok = tc.study_document(
+                "https://task.chaoxing.com/documentStudy/learnPage?x=1",
+                self._plan(), {"encryTaskUserId": "T1"},
+            )
+        self.assertTrue(ok)
+        pings = [c for c in tc.session.calls if "ac_mark" in c[1]]
+        # 开读前先核对一次（0 秒），之后第 2、3 次核对才够 -> 至少要发 8 个点
+        self.assertGreaterEqual(len(pings), 8)
+
+    def test_no_reading_when_credit_already_met(self):
+        tc = self._make()
+        with mock.patch.object(tc, "_document_credited", return_value=999):
+            ok = tc.study_document(
+                "https://task.chaoxing.com/documentStudy/learnPage?x=1",
+                self._plan(), {"encryTaskUserId": "T1"},
+            )
+        self.assertTrue(ok)
+        self.assertFalse(any("ac_mark" in c[1] for c in tc.session.calls))
+
+    def test_stalled_credit_stops_instead_of_looping_forever(self):
+        tc = self._make()
+        clock = type("Clock", (), {"t": 0.0,
+                                   "now": lambda self: self.t,
+                                   "sleep": lambda self, s: setattr(self, "t", self.t + s)})()
+        with mock.patch.object(tc, "_document_credited", return_value=0), \
+             mock.patch.object(tc_mod.time, "time", clock.now), \
+             mock.patch.object(tc_mod.time, "sleep", clock.sleep):
+            ok = tc.study_document(
+                "https://task.chaoxing.com/documentStudy/learnPage?x=1",
+                self._plan(), {"encryTaskUserId": "T1"},
+            )
+        self.assertFalse(ok)
+
+
+class SituationalDialogueTestCase(unittest.TestCase):
+    """新版「情景对话」：参数提取、评分流解析、已有成绩直接复用."""
+
+    def setUp(self):
+        main.logger.remove()
+
+    def test_params_from_spa_url(self):
+        url = ("https://mooc2-ans.chaoxing.com/mooc2-ans-vue/situationalDialogue"
+               "?courseid=1&clazzid=2&cpi=3&publishRelationUuid=abc")
+        self.assertEqual(
+            tc_mod.TaskCenter._dialogue_params(url),
+            {"courseid": "1", "clazzid": "2", "cpi": "3", "publishRelationUuid": "abc"},
+        )
+
+    def test_params_missing_fields_returns_none(self):
+        """新版地址没有 aiEnc 也要能识别，但缺公共参数就不能继续."""
+        self.assertIsNone(tc_mod.TaskCenter._dialogue_params(
+            "https://x/mooc2-ans-vue/situationalDialogue?courseid=1"))
+        self.assertIsNone(tc_mod.TaskCenter._dialogue_params(""))
+
+    def test_parse_evaluate_text_accepts_progressive_json(self):
+        text = 'noise [debateBothEnd] {"totalScore": 86.5, "points": [{"name": "内容", "score": 88}]} tail'
+        data = tc_mod.TaskCenter._parse_evaluate_text(text)
+        self.assertEqual(data["totalScore"], 86.5)
+        self.assertEqual(data["points"][0]["score"], 88)
+
+    def test_parse_evaluate_text_falls_back_to_score_regex(self):
+        data = tc_mod.TaskCenter._parse_evaluate_text('{"totalScore": 72.0, "points": [')
+        self.assertEqual(data, {"totalScore": 72.0})
+
+    def test_parse_evaluate_text_rejects_garbage(self):
+        self.assertIsNone(tc_mod.TaskCenter._parse_evaluate_text(""))
+        self.assertIsNone(tc_mod.TaskCenter._parse_evaluate_text("nothing here"))
+
+    def test_dialogue_score_prefers_total_score(self):
+        self.assertEqual(tc_mod.TaskCenter._dialogue_score({"totalScore": 90}), 90.0)
+        self.assertEqual(tc_mod.TaskCenter._dialogue_score({"aiScore": "77"}), 77.0)
+        self.assertIsNone(tc_mod.TaskCenter._dialogue_score({}))
+
+    def test_existing_evaluated_record_returns_true_without_reading(self):
+        tc = make_task_center([])
+        with mock.patch.object(tc, "_dialogue_load", return_value={
+            "recordStatus": 2, "recordScore": 88, "aiEnc": "enc",
+        }):
+            self.assertTrue(tc._study_situational_dialogue(
+                "https://x/mooc2-ans-vue/situationalDialogue?courseid=1&clazzid=2&cpi=3&publishRelationUuid=abc"))
+        self.assertFalse(any("scene-chat" in c[1] for c in tc.session.calls))
+
+
+class SurveyTestCase(unittest.TestCase):
+    """问卷（planType 6）：答案编码、precast 预填、控件取值."""
+
+    def setUp(self):
+        main.logger.remove()
+
+    def test_encode_round_trip(self):
+        text = '{"11":{"compt":"radiobutton"}}'
+        encoded = tc_mod._survey_encode(text)
+        raw = base64.b64decode(encoded)
+        plain = zlib.decompress(bytes(byte ^ 0x66 for byte in raw)).decode("utf-8")
+        self.assertEqual(plain, text)
+
+    def test_precast_parses_task_context(self):
+        raw = ('{"data":[{"compt":"editinput","alias":"planUserId","val":[257469787]},'
+               '{"alias":"taskId","val":[5026533]}]}')
+        self.assertEqual(tc_mod.TaskCenter._survey_precast(raw),
+                         {"planUserId": "257469787", "taskId": "5026533"})
+        self.assertEqual(tc_mod.TaskCenter._survey_precast(""), {})
+
+    def test_hidden_builtin_fields_take_precast_value(self):
+        tc = make_task_center([])
+        controls = [{
+            "id": 1, "alias": "planUserId", "compt": "editinput",
+            "fields": [{"tip": {"text": "系统内置字段，用户提交问卷时不可见"}, "values": []}],
+        }]
+        answers = tc._survey_answers(controls, {"planUserId": "257469787"})
+        self.assertEqual(answers[0]["fields"][0]["values"], [{"val": "257469787"}])
+
+    def test_single_choice_uses_writer_letter(self):
+        tc = make_task_center([])
+        tc.writer = type("W", (), {"choose_options": lambda self, q, opts, multiple=False: "B"})()
+        controls = [{
+            "id": 11, "compt": "radiobutton",
+            "fields": [{
+                "tip": {"text": "购买商品最关注的是哪一项"},
+                "verify": {"required": {"show": True}},
+                "options": [{"title": "价格"}, {"title": "品牌"}, {"title": "服务"}],
+            }],
+        }]
+        answers = tc._survey_answers(controls, {})
+        self.assertEqual(answers[0]["fields"][0]["values"], [{"val": "品牌"}])
+
+    def test_required_choice_without_options_is_not_faked(self):
+        tc = make_task_center([])
+        controls = [{
+            "id": 11, "compt": "radiobutton",
+            "fields": [{"tip": {"text": "空题"}, "verify": {"required": {"show": True}},
+                        "options": []}],
+        }]
+        self.assertIsNone(tc._survey_answers(controls, {}))
 
 
 if __name__ == "__main__":
