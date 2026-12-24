@@ -217,6 +217,20 @@ class VideoTestCase(unittest.TestCase):
         self.assertEqual(dots[-1], ["12", "12", "2"])
         self.assertIn(["12", "6", "1"], dots)
 
+    def test_force_video_time_uses_real_time_speed(self):
+        tc = make_task_center([
+            ("videoStudy/learnPage", FakeResponse(text=LEARN_PAGE)),
+            ("videoDataLog/dataLog", FakeResponse(payload={"result": True})),
+            ("planUserSchedule", FakeResponse(payload={"result": True})),
+        ], config={"speed": 2.0})
+        tc.chaoxing = type("Cx", (), {"force_video_time": True})()
+        with mock.patch("time.sleep") as sleeper:
+            self.assertTrue(tc.study_video(
+                "https://task.chaoxing.com/videoStudy/learnPage?x=1"))
+        args = [c.args[0] for c in sleeper.call_args_list if c.args]
+        self.assertIn(6.0, args)
+        self.assertNotIn(3.0, args)
+
     def test_rejected_dot_fails(self):
         tc = make_task_center([
             ("videoStudy/learnPage", FakeResponse(text=LEARN_PAGE)),
@@ -2015,6 +2029,30 @@ class DocumentPlatformCreditTestCase(unittest.TestCase):
             )
         self.assertFalse(ok)
 
+    def test_stalled_credit_gets_all_three_cooldowns(self):
+        tc = self._make()
+        plan = self._plan()
+        plan["planBreakthroughSet"]["documentWatchDuration"] = 5.0
+        clock = type("Clock", (), {"t": 0.0,
+                                   "now": lambda self: self.t,
+                                   "sleep": lambda self, s: setattr(self, "t", self.t + s)})()
+        sleep_args = []
+
+        def recording_sleep(seconds):
+            sleep_args.append(seconds)
+            clock.t += seconds
+
+        with mock.patch.object(tc, "_document_credited", return_value=0), \
+             mock.patch.object(tc_mod.time, "time", clock.now), \
+             mock.patch.object(tc_mod.time, "sleep", recording_sleep):
+            ok = tc.study_document(
+                "https://task.chaoxing.com/documentStudy/learnPage?x=1",
+                plan, {"encryTaskUserId": "T1"},
+            )
+        self.assertFalse(ok)
+        # 冷却后 last_change 归零 -> 每轮奔 300 秒都能再次触发, 共 3 轮 (900 秒).
+        self.assertGreaterEqual(sum(s for s in sleep_args if s < 30), 900)
+
 
 class SituationalDialogueTestCase(unittest.TestCase):
     """新版「情景对话」：参数提取、评分流解析、已有成绩直接复用."""
@@ -2064,6 +2102,28 @@ class SituationalDialogueTestCase(unittest.TestCase):
                 "https://x/mooc2-ans-vue/situationalDialogue?courseid=1&clazzid=2&cpi=3&publishRelationUuid=abc"))
         self.assertFalse(any("scene-chat" in c[1] for c in tc.session.calls))
 
+    def test_existing_evaluated_record_below_target_is_not_success(self):
+        tc = make_task_center([])
+        with mock.patch.object(tc, "_dialogue_load", return_value={
+            "recordStatus": 2, "recordScore": 50, "aiEnc": "enc",
+        }):
+            self.assertFalse(tc._study_situational_dialogue(
+                "https://x/mooc2-ans-vue/situationalDialogue?courseid=1&clazzid=2&cpi=3&publishRelationUuid=abc"))
+
+    def test_submitted_record_evaluates_without_chat_or_submit(self):
+        # recordStatus=1 是「已提交、评估中」：直接补评分流，不能再发对话/提交。
+        tc = make_task_center([])
+        with mock.patch.object(tc, "_dialogue_load", return_value={
+            "recordStatus": 1, "recordUuid": "r1", "aiEnc": "enc", "messages": [],
+        }), mock.patch.object(tc, "_dialogue_evaluate", return_value={"totalScore": 90}) as ev, \
+                mock.patch.object(tc, "_dialogue_chat") as chat, \
+                mock.patch.object(tc, "_dialogue_submit") as submit:
+            self.assertTrue(tc._study_situational_dialogue(
+                "https://x/mooc2-ans-vue/situationalDialogue?courseid=1&clazzid=2&cpi=3&publishRelationUuid=abc"))
+        ev.assert_called_once()
+        self.assertFalse(chat.called)
+        self.assertFalse(submit.called)
+
 
 class SurveyTestCase(unittest.TestCase):
     """问卷（planType 6）：答案编码、precast 预填、控件取值."""
@@ -2107,6 +2167,18 @@ class SurveyTestCase(unittest.TestCase):
         }]
         answers = tc._survey_answers(controls, {})
         self.assertEqual(answers[0]["fields"][0]["values"], [{"val": "品牌"}])
+
+    def test_value_data_nests_values_array_like_frontend(self):
+        # 前端 dx(): groupValues[0].values = [fields[0].values]，少一层就是空答案。
+        answers = [{
+            "id": 11, "compt": "radiobutton", "inDetailGroupIndex": 0,
+            "hasAuthority": True, "fromDetail": False,
+            "fields": [{"values": [{"val": "品牌"}]}],
+        }]
+        data = tc_mod._survey_value_data(answers)
+        group = data["11"]["groupValues"][0]
+        self.assertEqual(group["values"], [[{"val": "品牌"}]])
+        self.assertFalse(data["11"]["fromDetail"])
 
     def test_required_choice_without_options_is_not_faked(self):
         tc = make_task_center([])

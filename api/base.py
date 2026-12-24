@@ -1450,10 +1450,11 @@ class Chaoxing:
         _dtoken, duration = metadata
         play_time = min(int(_job.get("playTime") or 0) // 1000, duration)
         try:
-            interval = int(float((_job_info or {}).get("reportTimeInterval") or 60))
+            interval = float((_job_info or {}).get("reportTimeInterval") or 60)
         except (TypeError, ValueError):
-            interval = 60
-        interval = max(30, interval)
+            interval = 60.0
+        if interval <= 0:
+            interval = 60.0
         # 服务端按真实经过的时间 1:1 记账；倍速只会提前推到片尾再干等。
         _speed = 1.0
         logger.info(

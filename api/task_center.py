@@ -217,6 +217,32 @@ def _survey_encode(text: str) -> str:
     return base64.b64encode(bytes(byte ^ 0x66 for byte in zlib.compress(raw))).decode("ascii")
 
 
+def _survey_value_data(answers: list) -> dict:
+    """把答案项做成前端 dx() 的 formIdValueData 结构。
+
+    前端的 groupValues[].values 是「字段值的数组」：单选字段的
+    fields[0].values 是 [{"val": ...}]，外面还要再包一层。
+    这层少了，平台会把答案当成空。
+    """
+    values = {}
+    for item in answers:
+        fields = item.get("fields") or [{}]
+        field = fields[0] if isinstance(fields[0], dict) else {}
+        values[str(item.get("id"))] = {
+            "compt": item.get("compt"),
+            "inDetailGroupIndex": item.get("inDetailGroupIndex", 0),
+            "id": item.get("id"),
+            "hasAuthority": item.get("hasAuthority", True),
+            "fromDetail": item.get("fromDetail", False),
+            "groupValues": [{
+                "values": [field.get("values") or []],
+                "hasAuthority": item.get("hasAuthority", True),
+                "isShow": True,
+            }],
+        }
+    return values
+
+
 def _read_point_enc(params: dict) -> str:
     """按云盘阅读器 addPoint.js 的规则计算 ac_mark.enc."""
     #
@@ -803,8 +829,10 @@ class TaskCenter:
         vo, encry_id, info, duration = metadata
 
         required = self.need_seconds(plan, "enableVideoWatchDuration", "videoWatchDuration")
-        # 有时长要求 -> 1 倍速，保证"有效观看时长"和真实时间一致
-        speed = 1.0 if required else self.speed
+        # 有时长要求 -> 1 倍速，保证"有效观看时长"和真实时间一致；
+        # 章节的 force_video_time 也覆盖任务中心视频。
+        force_time = bool(getattr(self.chaoxing, "force_video_time", False))
+        speed = 1.0 if (required or force_time) else self.speed
         try:
             watched = int(vo.get("farthestTimeValue") or vo.get("currentTime") or 0)
         except (TypeError, ValueError):
@@ -978,11 +1006,15 @@ class TaskCenter:
                                     "平台阅读记账停在 {} 秒，冷却 {} 分钟后继续（第 {}/{} 轮）",
                                     credited, DOCUMENT_COOLDOWN // 60, cooldowns, DOCUMENT_COOLDOWNS,
                                 )
-                                if interrupt.should_stop():
-                                    return False
-                                time.sleep(DOCUMENT_COOLDOWN)
+                                deadline = time.time() + DOCUMENT_COOLDOWN
+                                while time.time() < deadline:
+                                    if interrupt.should_stop():
+                                        return False
+                                    time.sleep(min(1.0, deadline - time.time()))
                                 started = time.time()
-                                last_change = None
+                                # 冷却后从 0 重新计时：否则 observed 还是旧值，
+                                # last_change 会一直是 None，后面几轮冷却全失效。
+                                last_change = 0.0
                                 continue
                             logger.warning(
                                 "平台阅读记账停在 {} 秒，冷却重试 {} 轮仍不动，这次放弃",
@@ -2231,20 +2263,7 @@ class TaskCenter:
         answers = self._survey_answers(controls, self._survey_precast(query.get("precast", "")))
         if answers is None:
             return False
-        values = {
-            str(item.get("id")): {
-                "compt": item.get("compt"),
-                "inDetailGroupIndex": item.get("inDetailGroupIndex", 0),
-                "id": item.get("id"),
-                "hasAuthority": item.get("hasAuthority", True),
-                "groupValues": [{
-                    "values": ((item.get("fields") or [{}])[0]).get("values") or [],
-                    "hasAuthority": item.get("hasAuthority", True),
-                    "isShow": True,
-                }],
-            }
-            for item in answers
-        }
+        values = _survey_value_data(answers)
         if not self.confirm_submission("问卷", title):
             return False
         body = {
@@ -2521,9 +2540,17 @@ class TaskCenter:
         data = self._dialogue_load(params)
         if data is None:
             return False
-        if str(data.get("recordStatus") or "") == "2":
-            logger.info("情景对话已有评估结果 {}，无需重做", data.get("recordScore"))
-            return True
+        record_status = str(data.get("recordStatus") or "")
+        if record_status == "2":
+            score = self._dialogue_score(data)
+            if score is not None and score >= self.ai_practice_min_score:
+                logger.info("情景对话已有评估结果 {}，无需重做", score)
+                return True
+            logger.warning(
+                "情景对话已有评估结果 {}，未达到目标 {}，不按完成处理",
+                score, self.ai_practice_min_score,
+            )
+            return False
         ai_enc = str(data.get("aiEnc") or "")
         if not ai_enc:
             logger.warning("情景对话缺少 aiEnc（load-data 未返回），本次跳过")
@@ -2544,22 +2571,25 @@ class TaskCenter:
         )
         print(f"      · 情景对话：{data.get('title') or 'AI 实践'}（约 2 分钟）")
 
-        submitted = False
+        # recordStatus=1 表示已提交、仍在评估：直接补评分流，绝不再发消息或 submit。
+        submitted = record_status == "1"
+        if submitted:
+            logger.info("情景对话已提交（评估中），跳过对话与提交，直接补评分")
         for _ in range(self.ai_practice_max_rounds):
             if interrupt.should_stop():
                 return False
-            for _turn in range(2):
-                reply = self._dialogue_reply(data, messages)
-                if not reply:
-                    self._set_outcome(TaskOutcome.FAILED)
-                    return False
-                answer = self._dialogue_chat(params, record_uuid, reply)
-                if answer is None:
-                    return False
-                messages.append({"role": "user", "content": reply})
-                messages.append({"role": "assistant", "content": answer})
-                time.sleep(2)
             if not submitted:
+                for _turn in range(2):
+                    reply = self._dialogue_reply(data, messages)
+                    if not reply:
+                        self._set_outcome(TaskOutcome.FAILED)
+                        return False
+                    answer = self._dialogue_chat(params, record_uuid, reply)
+                    if answer is None:
+                        return False
+                    messages.append({"role": "user", "content": reply})
+                    messages.append({"role": "assistant", "content": answer})
+                    time.sleep(2)
                 if not self._dialogue_submit(params, record_uuid):
                     return False
                 submitted = True
@@ -2743,7 +2773,7 @@ class TaskCenter:
     def _dialogue_score(result: dict) -> Optional[float]:
         if not isinstance(result, dict):
             return None
-        for key in ("totalScore", "aiScore", "score"):
+        for key in ("totalScore", "aiScore", "score", "recordScore"):
             value = result.get(key)
             if value is None or value == "":
                 continue

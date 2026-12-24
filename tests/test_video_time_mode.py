@@ -85,7 +85,7 @@ class AudioJobDecodeTestCase(unittest.TestCase):
 class ForceVideoTimeTestCase(unittest.TestCase):
     """force_video_time: 禁用秒过、按 reportTimeInterval 上报、续播不回卷."""
 
-    def _run(self, verdict, job=None, job_info=None):
+    def _run(self, verdict, job=None, job_info=None, speed=1.0):
         cx = Chaoxing(force_video_time=True)
         clock = {"now": 1000.0}
         calls = []
@@ -104,8 +104,13 @@ class ForceVideoTimeTestCase(unittest.TestCase):
         job = job or {"name": "测试视频", "playTime": 0, "jobid": "j1",
                       "objectid": "o1", "otherinfo": "nodeId_1", "rt": "1",
                       "videoFaceCaptureEnc": "", "attDuration": "", "attDurationEnc": ""}
-        with mock.patch.object(base_mod.SessionManager, "get_session", return_value=object()),              mock.patch.object(cx, "_video_metadata", return_value=("dtoken", 100)),              mock.patch.object(cx, "video_progress_log", side_effect=fake_log),              mock.patch.object(cx, "_refresh_video_bar", return_value=None),              mock.patch.object(base_mod.time, "time", fake_time),              mock.patch.object(base_mod.time, "sleep", fake_sleep):
-            result = cx._study_video({}, job, job_info or {"reportTimeInterval": 60}, 1.0)
+        with mock.patch.object(base_mod.SessionManager, "get_session", return_value=object()), \
+                mock.patch.object(cx, "_video_metadata", return_value=("dtoken", 100)), \
+                mock.patch.object(cx, "video_progress_log", side_effect=fake_log), \
+                mock.patch.object(cx, "_refresh_video_bar", return_value=None), \
+                mock.patch.object(base_mod.time, "time", fake_time), \
+                mock.patch.object(base_mod.time, "sleep", fake_sleep):
+            result = cx._study_video({}, job, job_info or {"reportTimeInterval": 60}, speed)
         return result, calls
 
     def test_no_instant_pass_and_waits_report_interval(self):
@@ -118,6 +123,24 @@ class ForceVideoTimeTestCase(unittest.TestCase):
         self.assertTrue(gaps)
         self.assertTrue(all(gap >= 60 for gap in gaps), gaps)
 
+    def test_report_time_interval_is_not_clamped_to_30(self):
+        result, calls = self._run(
+            lambda playing, isdrag: (playing >= 100, 200),
+            job_info={"reportTimeInterval": 10},
+        )
+        self.assertEqual(result, StudyResult.SUCCESS)
+        gaps = [round(b[0] - a[0]) for a, b in zip(calls, calls[1:])]
+        self.assertTrue(gaps)
+        self.assertTrue(all(gap >= 10 for gap in gaps), gaps)
+        self.assertTrue(any(gap == 10 for gap in gaps), gaps)
+
+    def test_configured_speed_is_ignored(self):
+        result, calls = self._run(
+            lambda playing, isdrag: (playing >= 100, 200), speed=2.0)
+        self.assertEqual(result, StudyResult.SUCCESS)
+        # 强制模式按真实时间 1:1 推进：100 秒的片子在 120 秒后到片尾，而不是 60 秒。
+        self.assertGreaterEqual(calls[-1][0] - calls[0][0], 100)
+
     def test_resume_does_not_rewind(self):
         job = {"name": "测试视频", "playTime": 60000, "jobid": "j1",
                "objectid": "o1", "otherinfo": "nodeId_1", "rt": "1",
@@ -125,6 +148,26 @@ class ForceVideoTimeTestCase(unittest.TestCase):
         result, calls = self._run(lambda playing, isdrag: (playing >= 100, 200), job=job)
         self.assertEqual(result, StudyResult.SUCCESS)
         self.assertEqual(calls[0][1], 60)
+
+    def test_audio_type_uses_audio_headers(self):
+        cx = Chaoxing(force_video_time=True)
+        seen = {}
+
+        def fake_meta(session, job, headers):
+            seen["headers"] = headers
+            return ("dtoken", 10)
+
+        job = {"name": "测试音频", "playTime": 0, "jobid": "j1",
+               "objectid": "o1", "otherinfo": "nodeId_1", "rt": "1"}
+        with mock.patch.object(base_mod.SessionManager, "get_session", return_value=object()), \
+                mock.patch.object(cx, "_video_metadata", side_effect=fake_meta), \
+                mock.patch.object(cx, "video_progress_log", return_value=(True, 200)), \
+                mock.patch.object(cx, "_refresh_video_bar", return_value=None), \
+                mock.patch.object(base_mod.time, "time", return_value=1000.0), \
+                mock.patch.object(base_mod.time, "sleep", return_value=None):
+            result = cx._study_video({}, job, {"reportTimeInterval": 60}, 1.0, _type="Audio")
+        self.assertEqual(result, StudyResult.SUCCESS)
+        self.assertIs(seen["headers"], base_mod.gc.AUDIO_HEADERS)
 
     def test_full_duration_unpassed_item_is_eventually_error(self):
         result, calls = self._run(lambda playing, isdrag: (False, 200))

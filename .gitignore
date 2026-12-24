@@ -167,6 +167,7 @@ start*.bat
 myConfig/
 
 # Private development material must never be published.
+/tmp/
 AGENTS.md
 CLAUDE.md
 docs/handoff/

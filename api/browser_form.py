@@ -14,6 +14,7 @@ import json
 import os
 import random
 import select
+import shlex
 import shutil
 import subprocess
 import time
@@ -111,31 +112,38 @@ def _launch(chrome, profile_dir):
     cmd_read, cmd_write = os.pipe()
     resp_read, resp_write = os.pipe()
 
-    def _child_fds():
-        os.dup2(cmd_read, 3)
-        os.dup2(resp_write, 4)
-
-    process = subprocess.Popen(
-        [
-            chrome,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--disable-sync",
-            f"--user-data-dir={profile_dir}",
-            "--remote-debugging-pipe",
-            "about:blank",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        # pass_fds 的关闭列表在 preexec 之前就算好了，dup2 出来的 fd 3/4
-        # 会被一并关掉（实测 Chrome 立刻报“调试管道关闭”），所以用 close_fds=False。
-        close_fds=False,
-        preexec_fn=_child_fds,
-    )
+    args = [
+        chrome,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        f"--user-data-dir={profile_dir}",
+        "--remote-debugging-pipe",
+        "about:blank",
+    ]
+    # Chrome 约定 --remote-debugging-pipe 读 fd 3、写 fd 4。用 sh 的重定向
+    # 建好这两个描述符再 exec，避免 preexec_fn（多线程进程里不安全）和
+    # close_fds=False（会泄漏父进程所有打开的 fd）。
+    command = ("exec " + " ".join(shlex.quote(arg) for arg in args)
+               + f" 3<&{cmd_read} 4>&{resp_write}")
+    try:
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            pass_fds=(cmd_read, resp_write),
+        )
+    except Exception:
+        os.close(cmd_read)
+        os.close(cmd_write)
+        os.close(resp_read)
+        os.close(resp_write)
+        raise
     os.close(cmd_read)
     os.close(resp_write)
     return _Pipe(process, cmd_write, resp_read)
@@ -183,13 +191,18 @@ def _with_page(url, cookies, callback, profile_root=None, timeout=45):
             pipe.call("Network.setCookies", {"cookies": cookie_list}, session_id)
         pipe.call("Page.navigate", {"url": url}, session_id, timeout=30)
         deadline = time.time() + timeout
+        loaded = False
         while time.time() < deadline:
             time.sleep(2)
             try:
                 if _evaluate(pipe, session_id, "document.readyState") == "complete":
+                    loaded = True
                     break
             except Exception:
                 continue
+        if not loaded:
+            logger.warning("浏览器页面在 {} 秒内没有加载完成: {}", timeout, url[:120])
+            return None
         time.sleep(2)
         return callback(pipe, session_id)
     except Exception as e:
@@ -209,25 +222,6 @@ def open_page(url, cookies, seconds=8, profile_root=None, timeout=45):
         return True
 
     return bool(_with_page(url, cookies, _visit, profile_root=profile_root, timeout=timeout))
-
-
-def eval_js(url, cookies, expression, profile_root=None, timeout=45):
-    """打开页面后执行一段 JS 并返回结果（只读探测用）."""
-
-    def _run(pipe, session_id):
-        return _evaluate(pipe, session_id, expression, timeout=30)
-
-    return _with_page(url, cookies, _run, profile_root=profile_root, timeout=timeout)
-
-
-def read_page_text(url, cookies, profile_root=None, timeout=45, max_chars=20000):
-    """返回页面渲染后可见的正文（成绩页这类必须 JS 渲染的页面用）."""
-
-    def _read(pipe, session_id):
-        text = _evaluate(pipe, session_id, "document.body.innerText", timeout=30)
-        return str(text or "")[:max_chars]
-
-    return _with_page(url, cookies, _read, profile_root=profile_root, timeout=timeout)
 
 
 def submit_in_browser(url, cookies, profile_root=None, timeout=45):

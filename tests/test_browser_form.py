@@ -90,5 +90,25 @@ class PipeTestCase(unittest.TestCase):
                 pipe.call("Browser.getVersion", timeout=5)
 
 
+class LaunchTestCase(unittest.TestCase):
+    """Chrome 管道用 sh 重定向到 fd 3/4，不再用 preexec_fn 或 close_fds=False."""
+
+    def test_launch_redirects_fds_without_preexec(self):
+        process = mock.Mock()
+        with mock.patch.object(browser_form.subprocess, "Popen", return_value=process) as popen:
+            pipe = browser_form._launch("/tmp/Chrome Path/Chrome", "/tmp/profile dir")
+            try:
+                args, kwargs = popen.call_args
+                self.assertEqual(args[0][:2], ["/bin/sh", "-c"])
+                self.assertIn("3<&", args[0][2])
+                self.assertIn("4>&", args[0][2])
+                self.assertIn("Chrome Path", args[0][2])
+                self.assertTrue(kwargs["close_fds"])
+                self.assertEqual(len(kwargs["pass_fds"]), 2)
+                self.assertNotIn("preexec_fn", kwargs)
+            finally:
+                pipe.close()
+
+
 if __name__ == "__main__":
     unittest.main()
