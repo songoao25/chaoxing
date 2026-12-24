@@ -210,12 +210,20 @@ def _extract_points_from_chapter(chapter_unit) -> List[Dict[str, Any]]:
             need_unlock = True
 
         # 判断是否已完成
-        is_finished = "已完成" in hover_tips
+        # 未完成任务数（catalog_points_yi）：辅导材料等非任务点没有
+        # knowledgeJobCount，这个数字是 0。只按 hover 的"已完成"判断，
+        # 会把它们一直当成待刷任务反复访问。
+        unfinished_text = clean_text(_sel_text(point, "span.catalog_points_yi"))
+        unfinished_count = None
+        if unfinished_text and unfinished_text.isdigit():
+            unfinished_count = int(unfinished_text)
+        is_finished = "已完成" in hover_tips or (unfinished_count == 0 and not job_count_attr)
 
         point_detail = {
             "id": point_id,
             "title": point_title,
             "jobCount": job_count,
+            "unfinished_count": unfinished_count,
             "has_finished": is_finished,
             "need_unlock": need_unlock
         }
@@ -447,6 +455,13 @@ def _process_video_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "attDuration": card.get("attDuration", ""),
             "attDurationEnc": card.get("attDurationEnc", ""),
             "videoFaceCaptureEnc": card.get("videoFaceCaptureEnc", ""),
+            "is_audio": (
+                str(card.get("property", {}).get("module", "")).lower() == "insertaudio"
+                or str(card.get("property", {}).get("type", "")).lower()
+                in (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac")
+                or str(card.get("property", {}).get("name", "")).lower()
+                .endswith((".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"))
+            ),
         }
     except KeyError:
         logger.warning("出现转码失败视频，已跳过...")

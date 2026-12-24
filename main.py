@@ -235,6 +235,12 @@ def parse_args():
         default=100,
         help="章节学习次数目标总次数 (默认100)",
     )
+    parser.add_argument(
+        "-fvt",
+        "--force-video-time",
+        action="store_true",
+        help="强制按真实时长刷音视频：禁用瞬间完成，按 reportTimeInterval 上报直到通过",
+    )
 
     # 在解析之前捕获 -h 的行为
     if len(sys.argv) == 2 and sys.argv[1] in {"-h", "--help"}:
@@ -279,6 +285,8 @@ def load_config_from_file(config_path):
             common_config["work_max_retries"] = 3
         if "work_redo_enabled" in common_config:
             common_config["work_redo_enabled"] = str_to_bool(common_config["work_redo_enabled"])
+        if "force_video_time" in common_config:
+            common_config["force_video_time"] = str_to_bool(common_config["force_video_time"])
         if "use_cookies" in common_config:
             common_config["use_cookies"] = str_to_bool(common_config["use_cookies"])
         if "add_learning_count" in common_config:
@@ -366,6 +374,7 @@ def build_config_from_args(args):
         "task_center": getattr(args, "task_center", None),
         "task_center_submit_mode": getattr(args, "task_center_submit_mode", None),
         "chapter_study": getattr(args, "chapter_study", None),
+        "force_video_time": bool(getattr(args, "force_video_time", False)),
         "ai_practice_min_score": 85.0,
         "ai_practice_max_rounds": 5,
     }
@@ -391,6 +400,8 @@ def init_config():
         common_config["task_center_submit_mode"] = normalize_submit_mode(
             args.task_center_submit_mode
         )
+    if getattr(args, "force_video_time", False):
+        common_config["force_video_time"] = True
     # 仅供任务中心的写作器使用；不会写回配置文件，也不会改变章节答题配置。
     common_config["_tiku_config"] = tiku_config
     return common_config, tiku_config, notification_config, args.config, args
@@ -457,6 +468,8 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     serial_video = str_to_bool(common_config.get("serial_video", False))
     # 是否允许自动重做(默认false: 仅检查并记录成绩, 适用于只允许作答一次的课程)
     work_redo_enabled = common_config.get("work_redo_enabled", False)
+    # 强制刷音视频时长模式（禁用秒过，防 403 风控）
+    force_video_time = str_to_bool(common_config.get("force_video_time", False))
 
     # 实例化超星API
     chaoxing = Chaoxing(
@@ -466,6 +479,7 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
         work_max_retries=work_max_retries,
         serial_video=serial_video,
         work_redo_enabled=work_redo_enabled,
+        force_video_time=force_video_time,
     )
 
     return chaoxing
@@ -480,11 +494,13 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
     # 视频任务
     if job["type"] == "video":
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
-        # 超星的接口没有返回当前任务是否为Audio音频任务
+        # 音频任务（property.module=insertaudio / .mp3）必须用 Audio 的 dtype 和 Referer
+        # 上报；用 Video 会被平台以 403【9011】code=6 拒绝。
+        _dtype = "Audio" if job.get("is_audio") else "Video"
         video_result = chaoxing.study_video(
-            course, job, job_info, _speed=speed, _type="Video", engine_info=engine_info
+            course, job, job_info, _speed=speed, _type=_dtype, engine_info=engine_info
         )
-        if video_result == StudyResult.ERROR:
+        if video_result == StudyResult.ERROR and _dtype == "Video":
             # 只有"读不到视频信息"（多半其实是音频任务）才回退音频。
             # 403 风控时不能立刻再跑一遍音频 —— 那等于连续撞风控，
             # 而且会把剩余时长整段再"播放"一次，反而更容易被判定异常（#445 #473 #488）。

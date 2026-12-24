@@ -767,6 +767,8 @@ class Chaoxing:
         self.cipher = AESCipher()
         self.tiku = tiku
         self.kwargs = kwargs
+        # 强制刷音视频时长：禁用"秒过"，从 0 秒开始按真实节奏上报（防 403 风控）
+        self.force_video_time = bool(kwargs.get("force_video_time", False))
         self.rollback_times = 0
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
@@ -1431,9 +1433,109 @@ class Chaoxing:
             pbar.refresh()
         return pbar
 
+    def _study_video_force(self, _course, _job, _job_info, _speed: float = 1.0,
+                           _type: Literal["Video", "Audio"] = "Video",
+                           engine_info: bool = False) -> StudyResult:
+        """强制刷时长模式：禁用秒过，从当前进度按真实时间节奏上报。
+
+        超星按真实经过的时间给进度记账（1:1）：位置到片尾不等于通过。
+        这里每 reportTimeInterval 秒上报一次（isdrag=0），到片尾后按同一节奏
+        重报（isdrag=4）直到服务端 isPassed=true。
+        """
+        _session = SessionManager.get_session()
+        headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
+        metadata = self._video_metadata(_session, _job, headers)
+        if metadata is None:
+            return StudyResult.ERROR
+        _dtoken, duration = metadata
+        play_time = min(int(_job.get("playTime") or 0) // 1000, duration)
+        try:
+            interval = int(float((_job_info or {}).get("reportTimeInterval") or 60))
+        except (TypeError, ValueError):
+            interval = 60
+        interval = max(30, interval)
+        # 服务端按真实经过的时间 1:1 记账；倍速只会提前推到片尾再干等。
+        _speed = 1.0
+        logger.info(
+            f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s [强制刷时长模式]"
+        )
+
+        forbidden_retry = 0
+        max_forbidden_retry = 2
+        stuck_at_end = 0
+        max_stuck_at_end = 12
+        started = time.time()
+        last_iter = started
+        next_report = started  # 立即上报当前起点
+        deadline = started + max(duration - play_time, 0) / max(_speed, 0.1) + interval * max_stuck_at_end + 120
+
+        pbar = None
+        passed = False
+        try:
+            while not passed:
+                if time.time() > deadline:
+                    logger.error(
+                        "任务 {} 已超过预计时间仍未被通过，先跳过稍后重试",
+                        _job.get("name", "?"),
+                    )
+                    return StudyResult.ERROR
+
+                if time.time() >= next_report:
+                    playing = int(play_time)
+                    isdrag = 4 if playing >= duration else 0
+                    passed, state = self.video_progress_log(
+                        _session, _course, _job, _job_info, _dtoken, duration, playing,
+                        _type, headers=headers, _isdrag=isdrag, engine_info=engine_info,
+                    )
+                    if state == 403:
+                        if forbidden_retry >= max_forbidden_retry:
+                            logger.warning("403重试失败, 跳过当前任务")
+                            return StudyResult.FORBIDDEN
+                        forbidden_retry += 1
+                        logger.warning(
+                            "出现403报错, 正在尝试刷新会话状态 (第{}次)", forbidden_retry
+                        )
+                        time.sleep(random.uniform(2, 4))
+                        refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
+                        if refreshed_meta and refreshed_meta.get("dtoken") and refreshed_meta.get(
+                                "duration") is not None:
+                            _dtoken = refreshed_meta["dtoken"]
+                            duration = int(refreshed_meta["duration"])
+                            logger.debug("视频令牌已刷新，持续时间: {}", duration)
+                            pbar = self._close_pbar_safe(pbar)
+                            next_report = time.time() + interval
+                            continue
+                        logger.error("会话恢复失败，刷新后的元数据缺少必要字段 (dtoken, duration)")
+                        return StudyResult.ERROR
+                    elif not passed and state != 200:
+                        return StudyResult.ERROR
+
+                    if not passed and playing >= duration:
+                        stuck_at_end += 1
+                        logger.warning(
+                            "任务 {} 已到片尾但平台未确认通过，继续按真实时间重报 ({}/{})",
+                            _job.get("name", "?"), stuck_at_end, max_stuck_at_end,
+                        )
+                        if stuck_at_end >= max_stuck_at_end:
+                            return StudyResult.ERROR
+                    next_report = time.time() + interval
+
+                dt = (time.time() - last_iter) * _speed
+                last_iter = time.time()
+                play_time = min(duration, play_time + dt)
+                pbar = self._refresh_video_bar(pbar, duration, play_time, _job)
+                time.sleep(gc.THRESHOLD)
+        finally:
+            pbar = self._close_pbar_safe(pbar)
+
+        logger.info("任务完成: {}", _job['name'])
+        return StudyResult.SUCCESS
+
     def _study_video(self, _course, _job, _job_info, _speed: float = 1.0,
                      _type: Literal["Video", "Audio"] = "Video",
                      engine_info: bool = False) -> StudyResult:
+        if getattr(self, "force_video_time", False):
+            return self._study_video_force(_course, _job, _job_info, _speed, _type, engine_info)
         _session = SessionManager.get_session()
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
